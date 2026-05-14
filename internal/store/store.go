@@ -16,6 +16,11 @@ var (
 	ErrInvalidOpType   = errors.New("invalid operation type")
 )
 
+// Add the op-type id constants
+// const (
+
+// )
+
 type Store struct {
 	db *sql.DB
 }
@@ -49,6 +54,7 @@ func (s *Store) migrate() error {
 		account_id INTEGER NOT NULL,
 		operation_type_id INTEGER NOT NULL,
 		amount REAL NOT NULL,
+		balance REAL NOT NULL,
 		event_date TEXT NOT NULL,
 		FOREIGN KEY (account_id) REFERENCES accounts(account_id),
 		FOREIGN KEY (operation_type_id) REFERENCES operation_types(operation_type_id)
@@ -100,38 +106,87 @@ func (s *Store) CreateTransaction(accountID int64, opTypeID int, amount float64)
 	var exists bool
 	err := s.db.QueryRow("SELECT 1 FROM operation_types WHERE operation_type_id = ?", opTypeID).Scan(&exists)
 	if errors.Is(err, sql.ErrNoRows) {
+		println(err.Error())
 		return model.Transaction{}, ErrInvalidOpType
 	}
 	if err != nil {
+		println(err.Error())
 		return model.Transaction{}, err
+	}
+
+	// tx, err := s.db.BeginTx();
+
+	var transactions []model.Transaction
+	rows, err := s.db.Query("SELECT transaction_id, account_id, operation_type_id, amount, balance from transactions WHERE account_id = ? AND balance < 0 AND operation_type_id != 4 ORDER BY transaction_id ASC", accountID)
+
+	for rows.Next() {
+		var transaction model.Transaction
+		if err := rows.Scan(&transaction.TransactionID, &transaction.AccountID, &transaction.OperationTypeID, &transaction.Amount, &transaction.Balance); err != nil {
+			println(err.Error())
+		}
+
+		transactions = append(transactions, transaction)
+	}
+
+	defer rows.Close()
+
+	// Add a check to do this only if this is a credit vocuvher -4
+
+	balance := amount
+	if opTypeID == 4 {
+		values := map[int]float64{}
+		for i := 0; i < len(transactions); i++ {
+			// -50 + 25 = -25
+			tempBalance := transactions[i].Balance + balance
+			if tempBalance >= 0 {
+				balance = tempBalance
+				values[int(transactions[i].TransactionID)] = 0
+			} else {
+				balance = 0
+				values[int(transactions[i].TransactionID)] = tempBalance
+			}
+		}
+
+		for txID, newBalance := range values {
+			_, err := s.db.Exec("Update transactions SET balance = ? where transaction_id = ?", newBalance, txID)
+			if err != nil {
+				println("Update", err.Error())
+				return model.Transaction{}, err
+			}
+		}
 	}
 
 	// Enforce sign: purchases (1,2) and withdrawals (3) must be negative, credit voucher (4) must be positive
 	switch opTypeID {
 	case 1, 2, 3:
-		if amount > 0 {
+		if balance > 0 {
 			amount = -amount
+			balance = -balance
 		}
 	case 4:
-		if amount < 0 {
+		if balance < 0 {
 			amount = -amount
+			balance = -balance
 		}
 	}
 
 	now := time.Now().UTC()
 	res, err := s.db.Exec(
-		"INSERT INTO transactions (account_id, operation_type_id, amount, event_date) VALUES (?, ?, ?, ?)",
-		accountID, opTypeID, amount, now.Format(time.RFC3339Nano),
+		"INSERT INTO transactions (account_id, operation_type_id, amount, balance, event_date) VALUES (?, ?, ?, ?, ?)",
+		accountID, opTypeID, amount, balance, now.Format(time.RFC3339Nano),
 	)
 	if err != nil {
+		println(err.Error())
 		return model.Transaction{}, err
 	}
 	id, _ := res.LastInsertId()
+	// s.db.Close()
 	return model.Transaction{
 		TransactionID:   id,
 		AccountID:       accountID,
 		OperationTypeID: opTypeID,
 		Amount:          amount,
+		Balance:         balance,
 		EventDate:       now,
 	}, nil
 }
