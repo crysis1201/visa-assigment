@@ -114,29 +114,31 @@ func (s *Store) CreateTransaction(accountID int64, opTypeID int, amount float64)
 		return model.Transaction{}, err
 	}
 
-	// tx, err := s.db.BeginTx();
+	tx, err := s.db.Begin()
+	if err != nil {
+		return model.Transaction{}, err
+	}
+	defer tx.Rollback()
 
 	var transactions []model.Transaction
-	rows, err := s.db.Query("SELECT transaction_id, account_id, operation_type_id, amount, balance from transactions WHERE account_id = ? AND balance < 0 AND operation_type_id != 4 ORDER BY transaction_id ASC", accountID)
-
+	rows, err := tx.Query("SELECT transaction_id, account_id, operation_type_id, amount, balance from transactions WHERE account_id = ? AND balance < 0 AND operation_type_id != 4 ORDER BY transaction_id ASC", accountID)
+	if err != nil {
+		return model.Transaction{}, err
+	}
 	for rows.Next() {
 		var transaction model.Transaction
 		if err := rows.Scan(&transaction.TransactionID, &transaction.AccountID, &transaction.OperationTypeID, &transaction.Amount, &transaction.Balance); err != nil {
-			println(err.Error())
+			rows.Close()
+			return model.Transaction{}, err
 		}
-
 		transactions = append(transactions, transaction)
 	}
-
-	defer rows.Close()
-
-	// Add a check to do this only if this is a credit vocuvher -4
+	rows.Close()
 
 	balance := amount
 	if opTypeID == 4 {
 		values := map[int]float64{}
 		for i := 0; i < len(transactions); i++ {
-			// -50 + 25 = -25
 			tempBalance := transactions[i].Balance + balance
 			if tempBalance >= 0 {
 				balance = tempBalance
@@ -148,9 +150,7 @@ func (s *Store) CreateTransaction(accountID int64, opTypeID int, amount float64)
 		}
 
 		for txID, newBalance := range values {
-			_, err := s.db.Exec("Update transactions SET balance = ? where transaction_id = ?", newBalance, txID)
-			if err != nil {
-				println("Update", err.Error())
+			if _, err := tx.Exec("Update transactions SET balance = ? where transaction_id = ?", newBalance, txID); err != nil {
 				return model.Transaction{}, err
 			}
 		}
@@ -171,16 +171,19 @@ func (s *Store) CreateTransaction(accountID int64, opTypeID int, amount float64)
 	}
 
 	now := time.Now().UTC()
-	res, err := s.db.Exec(
+	res, err := tx.Exec(
 		"INSERT INTO transactions (account_id, operation_type_id, amount, balance, event_date) VALUES (?, ?, ?, ?, ?)",
 		accountID, opTypeID, amount, balance, now.Format(time.RFC3339Nano),
 	)
 	if err != nil {
-		println(err.Error())
 		return model.Transaction{}, err
 	}
 	id, _ := res.LastInsertId()
-	// s.db.Close()
+
+	if err := tx.Commit(); err != nil {
+		return model.Transaction{}, err
+	}
+
 	return model.Transaction{
 		TransactionID:   id,
 		AccountID:       accountID,
